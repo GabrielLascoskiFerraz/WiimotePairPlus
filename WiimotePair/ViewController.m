@@ -8,6 +8,7 @@
 #import "IOBluetoothDevicePair+Private.h"
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hid/IOHIDManager.h>
+#import <objc/runtime.h>
 
 static const CFIndex kWiimoteInputBufferSize = 64;
 static NSString* const kGCSyntheticDeviceKey = @"GCSyntheticDevice";
@@ -54,6 +55,84 @@ static NSString* HIDStringProperty(IOHIDDeviceRef device, CFStringRef key) {
         return nil;
     }
     return (__bridge NSString*)value;
+}
+
+#pragma mark - PIN request workaround
+
+// Recent macOS releases (seen on 27.4) report the Wii Remote's legacy PIN request
+// with pairing type 0. IOBluetoothCoreBluetoothCoordinator treats that as "Just
+// Works" and accepts it without a PIN, never calling devicePairingPINCodeRequest:.
+// The remote then rejects the pairing. Answer those requests with the real PIN.
+static const NSInteger kPairingTypeJustWorks = 0;
+static const NSUInteger kPairingTypePINCode = 6;
+
+static NSObject* gPINLock;
+static id gPendingPeer;
+static NSNumber* gPendingPINKey;
+static void (^gPINSentHandler)(void);
+
+typedef void (*PairingRequestIMP)(id, SEL, id, id, NSInteger, id);
+static PairingRequestIMP gOriginalPairingRequest;
+
+static NSNumber* WiimotePINKey(void) {
+    BluetoothDeviceAddress address;
+    NSString* addressString = [[IOBluetoothHostController defaultController] addressAsString];
+    if (addressString == nil || IOBluetoothNSStringToDeviceAddress(addressString, &address) != kIOReturnSuccess) {
+        return nil;
+    }
+
+    // The PIN is the Mac's Bluetooth address in reverse byte order.
+    uint8_t pin[sizeof(uint64_t)] = {0};
+    for (int i = 0; i < 6; i++) {
+        pin[i] = address.data[5 - i];
+    }
+
+    uint64_t key = 0;
+    memcpy(&key, pin, sizeof(key));
+    return @(key);
+}
+
+static void SetPendingWiimotePairing(id peer, NSNumber* key, void (^handler)(void)) {
+    @synchronized(gPINLock) {
+        gPendingPeer = peer;
+        gPendingPINKey = key;
+        gPINSentHandler = [handler copy];
+    }
+}
+
+static void WiimotePairingRequest(id self, SEL _cmd, id agent, id peer, NSInteger type, id passkey) {
+    NSNumber* key = nil;
+    void (^handler)(void) = nil;
+    @synchronized(gPINLock) {
+        if (type == kPairingTypeJustWorks && gPendingPeer != nil && [gPendingPeer isEqual:peer]) {
+            key = gPendingPINKey;
+            handler = gPINSentHandler;
+        }
+    }
+
+    if (key == nil) {
+        gOriginalPairingRequest(self, _cmd, agent, peer, type, passkey);
+        return;
+    }
+
+    // Reply on this thread: bluetoothd only honors the first answer it receives.
+    [(IOBluetoothCoreBluetoothCoordinator*)self pairPeer:peer forType:kPairingTypePINCode withKey:key];
+    if (handler != nil) {
+        dispatch_async(dispatch_get_main_queue(), handler);
+    }
+}
+
+static void InstallPINRequestWorkaround(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gPINLock = [NSObject new];
+        SEL selector = NSSelectorFromString(@"pairingAgent:peerDidRequestPairing:type:passkey:");
+        Method method = class_getInstanceMethod([IOBluetoothCoreBluetoothCoordinator class], selector);
+        if (method != NULL) {
+            gOriginalPairingRequest = (PairingRequestIMP)method_getImplementation(method);
+            method_setImplementation(method, (IMP)WiimotePairingRequest);
+        }
+    });
 }
 
 @interface ViewController ()
@@ -128,6 +207,8 @@ static void HIDInputReportCallback(void* context,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+
+    InstallPINRequestWorkaround();
 
     _experimentalMode = YES;
     _hidInputBuffer = calloc(kWiimoteInputBufferSize, sizeof(uint8_t));
@@ -856,8 +937,14 @@ static void HIDInputReportCallback(void* context,
     _devicePair.delegate = self;
     [_devicePair setUserDefinedPincode:true];
 
+    __weak ViewController* weakSelf = self;
+    SetPendingWiimotePairing([device classicPeer], WiimotePINKey(), ^{
+        [weakSelf setConnectionStatus:@"Bluetooth: PIN sent (macOS requested pairing without a PIN)"];
+    });
+
     IOReturn pairResult = [_devicePair start];
     if (pairResult != kIOReturnSuccess) {
+        SetPendingWiimotePairing(nil, nil, nil);
         char* pairResultString = mach_error_string(pairResult);
         [self transitionToState:WiimoteConnectionStateFailed];
         [self showPairingResultAlertWithTitle:@"Pairing Error"
@@ -877,28 +964,21 @@ static void HIDInputReportCallback(void* context,
 - (void)devicePairingPINCodeRequest:(id)sender {
     IOBluetoothDevicePair* pair = (IOBluetoothDevicePair*)sender;
     IOBluetoothDevice* device = [sender device];
-    IOBluetoothHostController* controller = [IOBluetoothHostController defaultController];
-    NSString* controllerAddressStr = [controller addressAsString];
-
-    BluetoothDeviceAddress controllerAddress;
-    IOBluetoothNSStringToDeviceAddress(controllerAddressStr, &controllerAddress);
-
-    BluetoothPINCode code;
-    memset(&code, 0, sizeof(code));
-    for (int i = 0; i < 6; i++) {
-        code.data[i] = controllerAddress.data[5 - i];
+    NSNumber* key = WiimotePINKey();
+    if (key == nil) {
+        [self setConnectionStatus:@"Bluetooth: could not read the Mac's Bluetooth address"];
+        return;
     }
 
-    uint64_t key = 0;
-    memcpy(&key, code.data, 6);
     [[IOBluetoothCoreBluetoothCoordinator sharedInstance] pairPeer:[device classicPeer]
                                                             forType:[pair currentPairingType]
-                                                            withKey:@(key)];
+                                                            withKey:key];
 }
 
 - (void)devicePairingFinished:(id)sender error:(IOReturn)error {
     IOBluetoothDevicePair* completedPair = (IOBluetoothDevicePair*)sender;
     IOBluetoothDevice* pairedDevice = [completedPair device];
+    SetPendingWiimotePairing(nil, nil, nil);
 
     if (error != kIOReturnSuccess) {
         char* pairResultString = mach_error_string(error);

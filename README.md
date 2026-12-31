@@ -204,6 +204,10 @@ Remove the remote from Bluetooth settings, open this version of WiimotePair, and
 
 Quit other instances of WiimotePair, Dolphin, WiiController, or similar controller utilities. Then open only the app from `dist/WiimotePair.app`.
 
+### Pairing fails with `0x00000002` or `0x0000001f`
+
+macOS sends the PIN request to every app that uses `IOBluetooth` and honors only the first answer, so another app can reply without a PIN before WiimotePair does. Quit Bluetooth utilities such as battery monitors, close System Settings, and pair again.
+
 ### The physical HID is found but cannot be opened
 
 Quit other applications that may be using the remote, reopen WiimotePair, and reconnect. Also verify Bluetooth permission under **Privacy & Security**.
